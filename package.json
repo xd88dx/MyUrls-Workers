@@ -1,0 +1,8 @@
+{
+  "name": "myurls-workers",
+  "private": true,
+  "scripts": {
+    "test": "node --test"
+  },
+  "type": "module"
+}

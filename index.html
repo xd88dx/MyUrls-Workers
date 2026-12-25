@@ -1,17 +1,16 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="MyUrls 短链接生成">
   <title>MyUrls</title>
   <link rel="icon" href="//img.znnu.com/favicon.ico" type="image/x-icon">
   <!-- 自建静态资源CDN By ~ Edge One-->
   <link href="//cdnjs.znnu.com/element-ui/2.13.0/theme-chalk/index.css" type="text/css" rel="stylesheet" />
   <script src="//cdnjs.znnu.com/vue/2.6.11/vue.min.js" type="application/javascript"></script>
   <script src="//cdnjs.znnu.com/element-ui/2.13.0/index.js" type="application/javascript"></script>
-  <script src="//cdnjs.znnu.com/vue-clipboard2/0.3.1/vue-clipboard.min.js" type="application/javascript"></script>
-  <script src="//cdnjs.znnu.com/jquery/3.6.0/jquery.min.js" type="application/javascript"></script>
   <!-- 自建静态资源CDN By ~ Edge One-->
 </head>
 
@@ -20,136 +19,160 @@
     <el-container>
       <el-header></el-header>
       <el-main>
-        <div :class="[isPc ? 'body-center body-width-pc' : 'body-center body-width-mb']">
-          <img width="300" src="//img.znnu.com/myurls/logo.png" @click="goToGayHub">
-          <el-input ref="long" v-model="longUrl" size="medium" @keyup.enter.native="enterToDoShort">
+        <div :class="['body-center', isPc ? 'body-width-pc' : 'body-width-mb']">
+          <img width="300" alt="MyUrls" src="//img.znnu.com/myurls/logo.png" @click="goToGitHub">
+          <el-input ref="long" v-model="longUrl" size="medium" placeholder="请输入长链接（http/https）"
+            @keyup.enter.native="doShort">
             <el-button slot="append" icon="el-icon-magic-stick" @click="doShort" :loading="loading"></el-button>
           </el-input>
-          <el-input ref="shortUrl" @dblclick.native="changeDisableStatus" class="copy-content" v-model="shortUrl" size="medium">
-            <el-button slot="append" v-clipboard:copy="shortUrl" v-clipboard:success="onCopy" ref="copy-btn"
-              icon="el-icon-document-copy"></el-button>
+          <el-input ref="shortUrl" @dblclick.native="changeDisableStatus" class="copy-content" v-model="shortUrl"
+            size="medium" placeholder="自定义后缀（可选，留空随机生成；双击可编辑）">
+            <el-button slot="append" icon="el-icon-document-copy" @click="copyShortUrl"></el-button>
           </el-input>
         </div>
       </el-main>
     </el-container>
   </div>
-  
- <script>
+
+  <script>
     const repo = 'https://github.com/yionchi'
+
+    // UTF-8 安全的 Base64：旧版直接 btoa，含中文等非 Latin-1 字符的链接会抛错卡死
+    function base64EncodeUtf8(str) {
+      const bytes = new TextEncoder().encode(str)
+      let binary = ''
+      bytes.forEach(b => { binary += String.fromCharCode(b) })
+      return btoa(binary)
+    }
 
     let app = new Vue({
       el: "#app",
       data() {
         return {
-          isPc: true,
-
+          isPc: window.innerWidth > 768,
           loading: false,
           longUrl: '',
           shortUrl: ''
         }
       },
-      created() {
-        const os = this.getOS()
-        if (os.isPc !== true) {
-          this.isPc = false
+      mounted() {
+        this.$refs.long && this.$refs.long.focus()
+        window.addEventListener('resize', () => { this.isPc = window.innerWidth > 768 })
+
+        // 服务端设置了 CREATE_TOKEN 时，可通过 ?token=xxx 首次带入并存本地
+        const params = new URLSearchParams(window.location.search)
+        const token = params.get('token')
+        if (token) {
+          try { localStorage.setItem('myurls-token', token) } catch (e) { /* 隐私模式忽略 */ }
+          params.delete('token')
+          const clean = window.location.pathname + (params.toString() ? '?' + params : '')
+          history.replaceState(null, '', clean)
+        }
+
+        // 检查并处理 ?error=404
+        if (params.get('error') === '404') {
+          this.$message.error('短链接已失效，请重新生成！')
+          params.delete('error')
+          const clean = window.location.pathname + (params.toString() ? '?' + params : '')
+          history.replaceState(null, '', clean)
         }
       },
-      mounted() {
-          this.$refs.long && this.$refs.long.focus();
-        
-          // 检查并处理 ?error=notfound
-          const url = new URL(window.location.href);
-          const error = url.searchParams.get("error");
-        
-          if (error === "404") {
-            this.$message.error("短链接已失效，请重新生成！");
-        
-            // 清理 URL 参数，避免刷新后重复提示
-            url.searchParams.delete("error");
-            // 如果还有其他参数，保留它们；否则退回到纯路径
-            const cleanUrl =
-              url.search ? `${url.pathname}${url.search}${url.hash}` : `${url.pathname}${url.hash}`;
-            history.replaceState(null, "", cleanUrl || "/");
-          }
-        },
       methods: {
-        enterToDoShort(ev) {
-          ev.keyCode === 13 && this.doShort()
-        },
-        doShort() {
-          let re = new RegExp('http(s*)://[^\s]*')
-          if (re.exec(this.longUrl) === null) {
+        async doShort(retryWithToken) {
+          if (this.loading) return // 防回车/连点重复创建
+          const longUrl = this.longUrl.trim()
+          let parsed
+          try {
+            parsed = new URL(longUrl)
+          } catch (e) {
             this.$message.warning('请输入正确格式的长链接')
+            return
+          }
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            this.$message.warning('只支持 http/https 长链接')
+            return
+          }
+          const customKey = this.shortUrl.indexOf('http') < 0 ? this.shortUrl.trim() : ''
+          if (customKey && !/^[A-Za-z0-9_-]{1,64}$/.test(customKey)) {
+            this.$message.warning('自定义后缀只能用字母、数字、-、_，最长 64 位')
             return
           }
 
           this.loading = true
+          try {
+            const data = new URLSearchParams()
+            data.append('longUrl', base64EncodeUtf8(longUrl))
+            data.append('shortKey', customKey)
+            const headers = { 'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8' }
+            let token = ''
+            try { token = localStorage.getItem('myurls-token') || '' } catch (e) { /* 忽略 */ }
+            if (token) headers['X-Api-Token'] = token
 
-            let data = new URLSearchParams();
-            data.append("longUrl", btoa(this.longUrl));
-            data.append("shortKey", this.shortUrl.indexOf('http') < 0 ? this.shortUrl : '');
-
-            // 使用 jQuery 的 ajax 方法代替 axios
-            $.ajax({
-              url: '/short',
-              type: 'POST',
-              data: data.toString(),
-              contentType: 'application/x-www-form-urlencoded; charset=utf-8',
-              success: (res) => {
-                if (res.Code === 1 && res.ShortUrl !== "") {
-                  this.shortUrl = res.ShortUrl;
-                  this.$copyText(this.shortUrl)
-                  this.$refs.shortUrl.disabled = true
-                  this.$message.success("短链接已复制到剪贴板");
-                } else {
-                  this.$message.error("短链接获取失败：" + res.Message);
-                }
-              },
-              error: () => {
-                this.$message.error("短链接获取失败");
-              },
-              complete: () => {
-                this.loading = false;
+            const resp = await fetch('/short', { method: 'POST', headers, body: data.toString() })
+            const res = await resp.json().catch(() => null)
+            if (resp.status === 401 && !retryWithToken) {
+              const input = window.prompt('该服务需要创建口令，请输入：')
+              if (input) {
+                try { localStorage.setItem('myurls-token', input) } catch (e) { /* 忽略 */ }
+                this.loading = false
+                return this.doShort(true)
               }
-            });
+              this.$message.error('短链接获取失败：需要创建口令')
+              return
+            }
+            if (res && res.Code === 1 && res.ShortUrl) {
+              this.shortUrl = res.ShortUrl
+              this.$refs.shortUrl.disabled = true
+              const copied = await this.copyText(this.shortUrl)
+              this.$message.success(copied ? '短链接已复制到剪贴板' : '短链接已生成，请手动复制')
+            } else {
+              this.$message.error('短链接获取失败：' + ((res && res.Message) || resp.status))
+            }
+          } catch (e) {
+            this.$message.error('短链接获取失败：网络错误')
+          } finally {
+            this.loading = false
+          }
         },
-        goToGayHub() {
+        async copyText(text) {
+          try {
+            await navigator.clipboard.writeText(text)
+            return true
+          } catch (e) {
+            // 非安全上下文/无权限时回退到传统复制方式
+            try {
+              const ta = document.createElement('textarea')
+              ta.value = text
+              ta.style.position = 'fixed'
+              ta.style.opacity = '0'
+              document.body.appendChild(ta)
+              ta.select()
+              const ok = document.execCommand('copy')
+              document.body.removeChild(ta)
+              return ok
+            } catch (e2) {
+              return false
+            }
+          }
+        },
+        async copyShortUrl() {
+          if (!this.shortUrl) return
+          const copied = await this.copyText(this.shortUrl)
+          if (copied) this.$message.success('Copied!')
+          else this.$message.warning('复制失败，请手动复制')
+        },
+        goToGitHub() {
           window.open(repo)
         },
-        getOS() {
-          let ua = navigator.userAgent,
-            isWindowsPhone = /(?:Windows Phone)/.test(ua),
-            isSymbian = /(?:SymbianOS)/.test(ua) || isWindowsPhone,
-            isAndroid = /(?:Android)/.test(ua),
-            isFireFox = /(?:Firefox)/.test(ua),
-            isChrome = /(?:Chrome|CriOS)/.test(ua),
-            isTablet = /(?:iPad|PlayBook)/.test(ua) || (isAndroid && !/(?:Mobile)/.test(ua)) || (isFireFox && /(?:Tablet)/.test(ua)),
-            isPhone = /(?:iPhone)/.test(ua) && !isTablet,
-            isPc = !isPhone && !isAndroid && !isSymbian;
-
-          return {
-            isTablet: isTablet,
-            isPhone: isPhone,
-            isAndroid: isAndroid,
-            isPc: isPc
-          };
-        },
-        getBodyClass() {
-          return this.isPc ? 'body-center body-width-pc' : 'body-center'
-        },
-        onCopy() {
-          this.$message.success("Copied!");
-        },
-        changeDisableStatus(event) {
+        changeDisableStatus() {
           this.$refs.shortUrl.disabled = false
         }
-      },
+      }
     })
   </script>
 
   <style>
     .body-center {
-      width: 40%;
       position: absolute;
       left: 50%;
       top: 30%;
